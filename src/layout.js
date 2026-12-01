@@ -3,6 +3,10 @@
   "use strict";
   function create(provider, schedule) {
     var codexComposer = '[data-codex-composer-root], [data-composer-surface-variant], #composer-background, form[data-chatgpt-composer], form[data-type="unified-composer"]';
+    var popupSelector = '[role="menu"], [role="listbox"], [data-composer-overlay-floating-ui]';
+    var jumpSelector = provider === "codex" ? 'button[class~="group/scroll-to-bottom"]' : 'back-to-bottom-fab button';
+    var controlSelector = popupSelector + ", " + jumpSelector;
+    var observedControls = [];
     function isNonChatPage() {
       return provider === "codex" && (/^\/(?:codex\/)?settings(?:\/|$)/i.test(location.pathname) ||
         /^#settings(?:[\/=?]|$)/i.test(location.hash));
@@ -21,7 +25,7 @@
             editable.disabled || editable.readOnly || !editable.getClientRects().length) continue;
         var style = getComputedStyle(editable);
         if (style.visibility === "hidden" || style.display === "none") continue;
-        var rect = visibleEditorRect(editable);
+        var rect = visibleRect(editable);
         if (rect.width < 100 || rect.height < 20 || rect.bottom <= 0 || rect.top >= window.innerHeight ||
             rect.right <= 0 || rect.left >= window.innerWidth) continue;
         var hint = [editable.id, editable.getAttribute("data-testid"), editable.getAttribute("aria-label"), editable.getAttribute("placeholder")].join(" ");
@@ -34,13 +38,19 @@
       return best;
     }
 
-    // Long drafts extend beyond their scrolling viewport. Only their visible
-    // part can obscure the meter, or qualify them as an on-screen composer.
-    function visibleEditorRect(editable) {
-      var box = editable.getBoundingClientRect();
+    // Clip drafts and menus to their scrolling containers. Out-of-flow
+    // elements escape clips between themselves and their containing block.
+    function visibleRect(node) {
+      var box = node.getBoundingClientRect();
       var rect = { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
-      for (var parent = editable.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
-        var style = getComputedStyle(parent), clip = parent.getBoundingClientRect();
+      var style = getComputedStyle(node);
+      while (node) {
+        // Top-layer content still respects clips inside the popup itself.
+        if (node.popover != null || (node.localName === "dialog" && node.matches(":modal"))) break;
+        node = style.position === "absolute" || style.position === "fixed" ? node.offsetParent : node.parentElement;
+        if (!node || node === document.body) break;
+        style = getComputedStyle(node);
+        var clip = node.getBoundingClientRect();
         if (/auto|scroll|hidden|clip/.test(style.overflowY || style.overflow)) {
           rect.top = Math.max(rect.top, clip.top); rect.bottom = Math.min(rect.bottom, clip.bottom);
         }
@@ -60,14 +70,15 @@
         ? codexComposer
         : provider === "gemini" ? 'input-area-v2, .input-area-container, .input-area-fieldset'
         : '[data-testid="chat-input-container"], [data-testid="composer"]';
-      // In Work mode the environment toolbar is a sibling of the input card.
-      var known = provider === "codex" && editable.closest("[data-codex-composer-root]");
-      if (!known || !known.getClientRects().length) known = editable.closest(selectors);
-      if (known && known !== editable) {
+      // Dot's outer root spans the pane. Use the innermost painted card for
+      // horizontal alignment, skipping wrappers with display: contents.
+      var known = editable.closest(selectors);
+      while (known && known !== editable) {
         var knownBox = known.getBoundingClientRect();
         if (knownBox.width && knownBox.height) return known;
+        known = provider === "codex" && known.parentElement && known.parentElement.closest(selectors);
       }
-      var rect = visibleEditorRect(editable);
+      var rect = visibleRect(editable);
       var parent = editable.parentElement;
       for (var depth = 0; parent && parent !== document.body && depth < 16; depth++, parent = parent.parentElement) {
         if (parent.matches('main, article, [role="main"]') ||
@@ -82,11 +93,11 @@
       return editable;
     }
 
-    var composerObserver = null, observedEditor = null, observedBoundary = null, observedToggle = null;
+    var composerObserver = null, observedEditor = null, observedBoundary = null, observedAccessory = null;
+    var footerSpacer = null;
     var greetingAdjustment = null;
     var greetingAnim = null;
     var lastPlaced = null;
-    var cachedComposerHeight = 0;
 
     function motionAllowed() {
       try {
@@ -152,7 +163,12 @@
       // with route, region and proximity guards rather than a main ancestor.
       var headings = document.querySelectorAll('h1, h2, [role="heading"]');
       for (var i = 0; i < headings.length; i++) {
-        var heading = headings[i], box = heading.getBoundingClientRect();
+        var heading = headings[i];
+        // The current home page wraps its inline h1 in an inline-block.
+        // CSS translate has no effect on a non-replaced inline element.
+        if (getComputedStyle(heading).display === "inline" && heading.parentElement.childElementCount === 1 &&
+            getComputedStyle(heading.parentElement).display === "inline-block") heading = heading.parentElement;
+        var box = heading.getBoundingClientRect();
         if (heading.closest('nav, aside, header, [role="navigation"], [role="dialog"], [aria-modal="true"], [data-message-author-role]') ||
             !heading.getClientRects().length || getComputedStyle(heading).visibility === "hidden" ||
             box.bottom > composerTop || box.bottom < composerTop - 180 ||
@@ -187,22 +203,22 @@
         animateGreeting(prevNode, "0 -" + prevShift + "px", prevOriginalValue);
       }
     }
-    function observeComposer(editable, boundary, toggle = null) {
-      if (editable === observedEditor && boundary === observedBoundary && toggle === observedToggle) return;
+    function observeComposer(editable, boundary, accessory = null) {
+      if (editable === observedEditor && boundary === observedBoundary && accessory === observedAccessory) return;
       if (composerObserver) composerObserver.disconnect();
-      observedEditor = editable; observedBoundary = boundary; observedToggle = toggle;
+      observedEditor = editable; observedBoundary = boundary; observedAccessory = accessory;
       if (!editable || typeof ResizeObserver === "undefined") return;
       if (!composerObserver) composerObserver = new ResizeObserver(schedule);
       composerObserver.observe(editable);
       if (boundary && boundary !== editable) composerObserver.observe(boundary);
-      if (toggle) composerObserver.observe(toggle);
+      if (accessory && accessory !== boundary) composerObserver.observe(accessory);
     }
 
-    function affectsAnchor(scrollTarget) {
-      if (!scrollTarget || scrollTarget === document || scrollTarget === document.documentElement || scrollTarget === document.body) return true;
-      if (observedBoundary && typeof scrollTarget.contains === "function" && scrollTarget.contains(observedBoundary)) return true;
-      if (observedEditor && typeof scrollTarget.contains === "function" && scrollTarget.contains(observedEditor)) return true;
-      return false;
+    function affectsPlacement(target) {
+      if (!target || target === document || target === document.documentElement || target === document.body) return true;
+      if (typeof target.contains !== "function") return false;
+      return target.contains(observedBoundary) || target.contains(observedEditor) ||
+        observedControls.some(function (control) { return target.contains(control); });
     }
 
     function setStyleProp(el, prop, value) {
@@ -213,11 +229,31 @@
       }
     }
 
+    // Both overlay footers measure their own height to inset the thread.
+    // A noninteractive sibling lets the host include the meter in that height.
+    function reserveFooterSpace(before, height) {
+      if (!before) {
+        if (footerSpacer) footerSpacer.remove();
+        footerSpacer = null;
+        return;
+      }
+      if (!footerSpacer) {
+        footerSpacer = document.createElement("div");
+        footerSpacer.className = "cum-footer-spacer";
+        footerSpacer.setAttribute("aria-hidden", "true");
+      }
+      setStyleProp(footerSpacer, "height", height + "px");
+      if (before.previousElementSibling !== footerSpacer) before.before(footerSpacer);
+    }
+
     function placeBar(barEl, editable, collapsed) {
       var boundary = editable ? composerBoundary(editable) : null;
       var area = provider === "gemini" && editable && editable.closest(".input-area-container");
-      var toggle = area ? area.querySelector("chat-spark-toggle") : null;
-      observeComposer(editable, boundary, toggle);
+      // Work can put an environment toolbar above the card. Gemini's Chat /
+      // Task switch similarly changes sides on mobile. Both affect only y.
+      var accessory = provider === "codex" && editable ? editable.closest("[data-codex-composer-root]")
+        : area ? area.querySelector("chat-spark-toggle") : null;
+      observeComposer(editable, boundary, accessory);
       var wasComposer = barEl.classList.contains("cum-composer");
       var hadPlacement = lastPlaced && lastPlaced.barEl === barEl;
       var isComposer = false;
@@ -229,13 +265,12 @@
         var vpH = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
         var width = Math.min(rect.width, vpW - 32);
         var anchorTop = rect.top;
-        if (toggle && getComputedStyle(toggle).visibility !== "hidden") {
-          var toggleBox = toggle.getBoundingClientRect();
-          if (toggleBox.height && toggleBox.right > rect.left && toggleBox.left < rect.right) anchorTop = Math.min(anchorTop, toggleBox.top);
+        if (accessory && accessory !== boundary && getComputedStyle(accessory).visibility !== "hidden") {
+          var accessoryBox = accessory.getBoundingClientRect();
+          if (accessoryBox.height && accessoryBox.right > rect.left && accessoryBox.left < rect.right) anchorTop = Math.min(anchorTop, accessoryBox.top);
         }
         // Avoid adding then immediately stripping composer classes when clearly out of room.
-        var clearlyNoRoom = rect.top >= vpH || rect.bottom <= 0 ||
-          (!wasComposer && cachedComposerHeight > 0 && anchorTop - cachedComposerHeight - 6 < 16);
+        var clearlyNoRoom = rect.top >= vpH || rect.bottom <= 0 || anchorTop <= 16 + 6;
         if (!clearlyNoRoom) {
           var narrow = width < 520;
           var compact = width < 760;
@@ -247,7 +282,6 @@
             ? { width: barEl.offsetWidth, height: barEl.offsetHeight }
             : barEl.getBoundingClientRect();
           var size = { width: rawBox.width, height: rawBox.height };
-          if (!collapsed && size.height > 0) cachedComposerHeight = size.height;
           var top = anchorTop - size.height - 6;
           // Retain the corner dock if scrolling/expansion leaves no room above.
           if (top >= 16 && rect.top < vpH && rect.bottom > 0) {
@@ -292,23 +326,42 @@
         } catch (_) {}
       }
       lastPlaced = { barEl: barEl, isComposer: isComposer };
-      protectEditor(barEl, boundary, toggle, targetBox);
+      var footerAnchor = null;
+      if (isComposer && provider === "codex") footerAnchor = editable.closest('.conversation-footer [data-role="composer"]');
+      // Gemini's desktop welcome card floats in the middle of the page.
+      // Only in-flow cards enlarge the footer and make room for suggestions.
+      if (isComposer && area && area.parentElement.matches("input-container") &&
+          !["absolute", "fixed"].includes(getComputedStyle(area).position)) footerAnchor = area;
+      reserveFooterSpace(footerAnchor, targetBox && targetBox.bottom - targetBox.top + 12);
+      protectControls(barEl, boundary, accessory, targetBox);
     }
 
-    // If a resized/expanded editor reaches the dock, temporarily hide the meter.
+    // Yield to the editor, open menus and overlapping conversation controls.
     // Visibility preserves its dimensions so it can reappear when space returns.
-    function protectEditor(barEl, boundary, toggle, targetBox) {
+    function protectControls(barEl, boundary, accessory, targetBox) {
       var overlaps = false;
       var bar = targetBox || barEl.getBoundingClientRect();
-      var editors = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [role="dialog"], [aria-modal="true"]'));
-      if (boundary) editors.push(boundary);
-      if (toggle) editors.push(toggle);
-      for (var i = 0; i < editors.length; i++) {
-        var editor = editors[i];
-        if (!editor.getClientRects().length || getComputedStyle(editor).visibility === "hidden") continue;
-        var rect = visibleEditorRect(editor);
+      var selectors = 'textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [role="dialog"], [aria-modal="true"]';
+      if (provider !== "claude") selectors += ", " + controlSelector;
+      var controls = Array.from(document.querySelectorAll(selectors));
+      if (provider !== "claude") {
+        observedControls = controls.filter(function (control) { return control.matches(controlSelector); });
+      }
+      if (boundary) controls.push(boundary);
+      if (accessory && accessory !== boundary) controls.push(accessory);
+      for (var i = 0; i < controls.length; i++) {
+        var control = controls[i];
+        if (!control.getClientRects().length) continue;
+        var style = getComputedStyle(control);
+        var popup = control.matches(popupSelector);
+        if (style.visibility === "hidden" || (control.matches(jumpSelector) &&
+            (control.getAttribute("aria-hidden") === "true" || style.pointerEvents === "none"))) continue;
+        if (popup && (style.pointerEvents === "none" || control.closest("[inert]")) && control.checkVisibility &&
+            !control.checkVisibility({ checkOpacity: true })) continue;
+        var rect = visibleRect(control);
         if (!rect.width || !rect.height) continue;
-        if (bar.left < rect.right + 4 && bar.right > rect.left - 4 && bar.top < rect.bottom + 4 && bar.bottom > rect.top - 4) {
+        var gap = popup ? 0 : 4;
+        if (bar.left < rect.right + gap && bar.right > rect.left - gap && bar.top < rect.bottom + gap && bar.bottom > rect.top - gap) {
           overlaps = true; break;
         }
       }
@@ -317,9 +370,17 @@
       setStyleProp(barEl, "visibility", overlaps ? "hidden" : "");
     }
 
+    function clearPlacement() {
+      reserveFooterSpace(null);
+      restoreGreeting(true);
+      observeComposer(null, null);
+      lastPlaced = null;
+      observedControls = [];
+    }
+
     return { findEditable: findEditable, composerBoundary: composerBoundary,
-      placeBar: placeBar, restoreGreeting: restoreGreeting, observeComposer: observeComposer,
-      affectsAnchor: affectsAnchor };
+      placeBar: placeBar, clearPlacement: clearPlacement,
+      affectsPlacement: affectsPlacement, controlSelector: controlSelector };
   }
   root.UsageLayout = { create: create };
 })(globalThis);

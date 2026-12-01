@@ -606,8 +606,7 @@
       barEl.remove();
       if (resetNode) { barEl = null; els = null; lastBarState = null; }
     }
-    layout.restoreGreeting(true);
-    layout.observeComposer(null, null);
+    layout.clearPlacement();
   }
 
   function render() {
@@ -764,6 +763,7 @@
   }
 
   var scheduled = false, layoutScheduled = false;
+  var movingControls = new Set();
   function schedule() {
     if (scheduled) return;
     scheduled = true;
@@ -775,7 +775,7 @@
   }
   function placeOnly() {
     var displayKey = { claude: "showClaude", codex: "showCodex", gemini: "showGemini" }[provider];
-    if (cfg[displayKey] === false || (provider === "gemini" && UsageProviders.isGeminiUsage(location.href))) {
+    if (cfg[displayKey] === false || providerScope() !== scope || (provider === "gemini" && UsageProviders.isGeminiUsage(location.href))) {
       render();
       return;
     }
@@ -800,6 +800,12 @@
     var run = function () {
       layoutScheduled = false;
       placeOnly();
+      movingControls.forEach(function (el) {
+        if (!el.isConnected || !el.getAnimations().some(function (anim) {
+          return anim.playState === "running" && anim.effect && anim.effect.getComputedTiming().endTime < Infinity;
+        })) movingControls.delete(el);
+      });
+      if (movingControls.size) scheduleLayout();
     };
     if (typeof requestAnimationFrame === "function" && motionMedia) requestAnimationFrame(run);
     else setTimeout(run, 16);
@@ -808,8 +814,47 @@
     return records.some(function (record) { return !barEl || !barEl.contains(record.target); });
   }
   function observeDom() {
-    new MutationObserver(function (records) { if (hasPageMutation(records)) schedule(); })
-      .observe(document.documentElement, { childList: true, subtree: true });
+    var options = { childList: true, subtree: true };
+    if (provider !== "claude") {
+      options.attributes = true;
+      options.attributeFilter = ["aria-expanded", "aria-hidden", "hidden", "inert", "class", "style", "data-state"];
+    }
+    new MutationObserver(function (records) {
+      var pageChanged = false;
+      for (var record of records) {
+        if (barEl && barEl.contains(record.target)) continue;
+        if (record.type === "attributes") {
+          if (record.attributeName === "aria-expanded" || record.target.matches(layout.controlSelector) ||
+              layout.affectsPlacement(record.target)) {
+            scheduleLayout();
+            return;
+          }
+        } else {
+          // Portals are often attached at the body, outside the composer.
+          if (record.target === document.body && provider !== "claude") {
+            scheduleLayout();
+            return;
+          }
+          pageChanged = true;
+        }
+      }
+      if (pageChanged) schedule();
+    }).observe(document.documentElement, options);
+    if (provider !== "claude") {
+      document.addEventListener("toggle", scheduleLayout, true);
+      // A sidebar transition can translate the composer without resizing it.
+      // Portals can likewise cross the bar without further DOM mutations.
+      // Follow finite motion on the control or its positioning wrapper.
+      var trackMotion = function (event) {
+        var el = event.target;
+        if (!el.matches || (barEl && barEl.contains(el)) ||
+            (!layout.affectsPlacement(el) && !el.matches(layout.controlSelector) && !el.querySelector(layout.controlSelector))) return;
+        movingControls.add(el);
+        scheduleLayout();
+      };
+      document.addEventListener("animationstart", trackMotion, true);
+      document.addEventListener("transitionrun", trackMotion, true);
+    }
   }
   window.addEventListener("resize", scheduleLayout);
   if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
@@ -817,7 +862,7 @@
     window.visualViewport.addEventListener("scroll", scheduleLayout);
   }
   document.addEventListener("scroll", function (event) {
-    if (layout.affectsAnchor(event.target)) scheduleLayout();
+    if (layout.affectsPlacement(event.target)) scheduleLayout();
   }, { capture: true, passive: true });
   document.addEventListener("input", scheduleLayout, { capture: true, passive: true });
 

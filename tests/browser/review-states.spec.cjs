@@ -12,6 +12,24 @@ test('corner dock uses compact reset text when a wide composer cannot be anchore
   expect(resets.every(el => el.scroll <= el.width)).toBe(true);
 });
 
+test('a docked narrow meter can reattach when widening or minimizing makes it fit', async ({ page }) => {
+  await page.setViewportSize({width:1200, height:700});
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.goto('http://127.0.0.1:4173/provider?provider=codex');
+  const card = page.locator('#composer');
+  const bar = page.locator('#cum-bar');
+  await expect(bar).toBeVisible();
+  await card.evaluate(el => Object.assign(el.style, {width:'320px', top:'65px', bottom:'auto'}));
+  await expect(bar).not.toHaveClass(/cum-composer/);
+  await card.evaluate(el => { el.style.width = '800px'; });
+  await expect(bar).toHaveClass(/cum-composer/);
+  await card.evaluate(el => { el.style.width = '320px'; });
+  await expect(bar).not.toHaveClass(/cum-composer/);
+  await page.getByRole('button', {name:'Minimize usage'}).click();
+  await expect(bar).toHaveClass(/cum-composer/);
+  await expect.poll(() => bar.evaluate(el => document.querySelector('#composer').getBoundingClientRect().top - el.getBoundingClientRect().bottom)).toBeCloseTo(6, 0);
+});
+
 test('missing reset or quota data keeps remaining values aligned without overflow', async ({ page }) => {
   await page.route('http://127.0.0.1:4173/provider?**', async route => {
     const response = await route.fetch();
@@ -37,4 +55,23 @@ test('viewport-capped wide composer uses compact reset text', async ({ page }) =
   await expect(bar).toHaveClass(/cum-compact/);
   await expect.poll(() => bar.evaluate(el => el.getBoundingClientRect().width)).toBe(668);
   expect(await bar.locator('.cum-reset').evaluateAll(els => els.every(el => el.scrollWidth <= el.clientWidth))).toBe(true);
+});
+
+test('wide quota bars show the full stale timestamp at the 760px breakpoint', async ({ page }, testInfo) => {
+  await page.setViewportSize({width:808, height:360});
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.goto('http://127.0.0.1:4173/provider?provider=gemini&theme=dark');
+  await page.evaluate(() => {
+    UsageGemini.fetchUsage = async () => ({
+      five:{pct:99.9}, weekly:{pct:100}, at:Date.now() - 4 * 86400000
+    });
+  });
+  await page.getByRole('button', {name:'Refresh Gemini usage'}).click();
+  const bar = page.locator('#cum-bar');
+  await expect(bar).toHaveAttribute('data-state','stale');
+  const updated = bar.locator('.cum-updated');
+  await expect(updated).toHaveText('stale · 4d ago');
+  await bar.screenshot({path:testInfo.outputPath('stale-timestamp.png')});
+  expect(await updated.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await bar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 });

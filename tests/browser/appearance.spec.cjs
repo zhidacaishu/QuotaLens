@@ -112,3 +112,18 @@ test('dark helper text retains readable contrast on opaque and reduced-transpare
     expect(contrast).toBeGreaterThanOrEqual(4.5);
   }
 });
+
+test('popup supplies Chrome an intrinsic width and switches fit smaller embedded previews', async ({ page }) => {
+  await page.setViewportSize({ width: 232, height: 600 });
+  await page.goto('http://127.0.0.1:4173/popup-preview');
+  const widths = await page.evaluate(() => {
+    const card = document.querySelector('.provider-switches').getBoundingClientRect();
+    const switches = Array.from(document.querySelectorAll('.provider-switches input'));
+    const contained = switches.every(el => el.getBoundingClientRect().right <= card.right);
+    // Chrome starts the action popup with a narrow viewport and asks the
+    // document for its preferred width before sizing the native window.
+    document.documentElement.style.width = 'max-content';
+    return {contained, preferred:document.body.getBoundingClientRect().width};
+  });
+  expect(widths).toEqual({contained:true, preferred:344});
+});
